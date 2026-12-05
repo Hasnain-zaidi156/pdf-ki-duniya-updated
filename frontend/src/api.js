@@ -1,14 +1,17 @@
 import { upload } from '@vercel/blob/client';
+// Backend base URL (Render). Empty in local dev so the Vite proxy handles /api.
+const BASE = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
 const tok = () => localStorage.getItem('token');
 async function req(url, { method = 'GET', body, auth } = {}) {
   const h = {};
   if (auth && tok()) h.Authorization = 'Bearer ' + tok();
   if (body && !(body instanceof FormData)) { h['Content-Type'] = 'application/json'; body = JSON.stringify(body); }
   let r;
-  try { r = await fetch(url, { method, headers: h, body }); } catch { throw new Error('Cannot reach server'); }
-  const d = await r.json().catch(() => ({}));
+  try { r = await fetch(BASE + url, { method, headers: h, body }); } catch { throw new Error('Cannot reach server'); }
+  const d = await r.json().catch(() => null);
+  if (d === null && r.ok) throw new Error('Server ne JSON nahi diya (API URL check karo)');
   if (r.status === 401 && auth) { localStorage.removeItem('token'); location.hash = '#/admin'; location.reload(); }
-  if (!r.ok) throw new Error(d.message || 'Request failed');
+  if (!r.ok) throw new Error((d && d.message) || 'Request failed');
   return d;
 }
 const A = (url, o = {}) => req(url, { ...o, auth: true });
@@ -17,7 +20,7 @@ export async function uploadBlob(file, folder) {
   const safe = (file.name || 'file').replace(/[^\w.\-]+/g, '_');
   const b = await upload(`${folder}/${safe}`, file, {
     access: 'public', multipart: file.size > 8e6,
-    handleUploadUrl: '/api/admin/blob-token',
+    handleUploadUrl: BASE + '/api/admin/blob-token',
     headers: { Authorization: 'Bearer ' + tok() },
   });
   return b.url;
@@ -25,10 +28,10 @@ export async function uploadBlob(file, folder) {
 export const api = {
   login: (b) => req('/api/auth/login', { method: 'POST', body: b }),
   pdfs: (p) => req('/api/pdfs?' + new URLSearchParams(p)),
-  cats: () => req('/api/categories'),
+  cats: () => req('/api/categories').then((d) => (Array.isArray(d) ? d : d.categories || [])),
   view: (id) => req(`/api/pdfs/${id}/view`, { method: 'POST' }),
-  fileUrl: (id) => `/api/pdfs/${id}/file`,
-  downloadUrl: (id) => `/api/pdfs/${id}/download`,
+  fileUrl: (id) => `${BASE}/api/pdfs/${id}/file`,
+  downloadUrl: (id) => `${BASE}/api/pdfs/${id}/download`,
   stats: () => A('/api/admin/stats'),
   aPdfs: () => A('/api/admin/pdfs'),
   savePdf: (body, id) => A('/api/admin/pdfs' + (id ? '/' + id : ''), { method: id ? 'PUT' : 'POST', body }),
