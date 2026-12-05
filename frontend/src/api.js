@@ -1,4 +1,3 @@
-import { upload } from '@vercel/blob/client';
 // Backend base URL (Render). Empty in local dev so the Vite proxy handles /api.
 const BASE = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
 const tok = () => localStorage.getItem('token');
@@ -15,25 +14,18 @@ async function req(url, { method = 'GET', body, auth } = {}) {
   return d;
 }
 const A = (url, o = {}) => req(url, { ...o, auth: true });
-// Upload straight from the browser to Vercel Blob (the API only issues a token).
-export async function uploadBlob(file, folder) {
-  const safe = (file.name || 'file').replace(/[^\w.\-]+/g, '_');
-  const b = await upload(`${folder}/${safe}`, file, {
-    access: 'public', multipart: file.size > 8e6,
-    handleUploadUrl: BASE + '/api/admin/blob-token',
-    headers: { Authorization: 'Bearer ' + tok() },
-  });
-  return b.url;
-}
+// Cover images are served by the API as relative paths -> prefix with the backend URL
+const fixCover = (p) => (p.thumbnail && p.thumbnail.startsWith('/') ? { ...p, thumbnail: BASE + p.thumbnail } : p);
+const fixAll = (d) => (Array.isArray(d) ? d.map(fixCover) : d);
 export const api = {
   login: (b) => req('/api/auth/login', { method: 'POST', body: b }),
-  pdfs: (p) => req('/api/pdfs?' + new URLSearchParams(p)),
+  pdfs: (p) => req('/api/pdfs?' + new URLSearchParams(p)).then(fixAll),
   cats: () => req('/api/categories').then((d) => (Array.isArray(d) ? d : d.categories || [])),
   view: (id) => req(`/api/pdfs/${id}/view`, { method: 'POST' }),
   fileUrl: (id) => `${BASE}/api/pdfs/${id}/file`,
   downloadUrl: (id) => `${BASE}/api/pdfs/${id}/download`,
   stats: () => A('/api/admin/stats'),
-  aPdfs: () => A('/api/admin/pdfs'),
+  aPdfs: () => A('/api/admin/pdfs').then(fixAll),
   savePdf: (body, id) => A('/api/admin/pdfs' + (id ? '/' + id : ''), { method: id ? 'PUT' : 'POST', body }),
   toggle: (id) => A(`/api/admin/pdfs/${id}/visibility`, { method: 'PATCH' }),
   delPdf: (id) => A('/api/admin/pdfs/' + id, { method: 'DELETE' }),

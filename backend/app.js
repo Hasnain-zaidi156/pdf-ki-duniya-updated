@@ -3,8 +3,8 @@ import cors from 'cors';
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
-import { handleUpload } from '@vercel/blob/client';
-import { del } from '@vercel/blob';
+import mongoose from 'mongoose';
+import multer from 'multer';
 import { User, Category, Pdf } from './models.js';
 import { sign, protect } from './auth.js';
 import { connectDB } from './db.js';
@@ -16,9 +16,48 @@ if (!process.env.JWT_SECRET || process.env.JWT_SECRET.startsWith('change-this'))
   console.warn('WARNING: JWT_SECRET missing/default - using a temporary one (logins reset on restart).');
 }
 
-// Files live in Vercel Blob (public URLs). Only URLs from our own blob store are accepted.
-const isBlobUrl = (u) => { try { const h = new URL(u); return h.protocol === 'https:' && h.hostname.endsWith('.blob.vercel-storage.com'); } catch { return false; } };
-const rm = (url) => { if (url && isBlobUrl(url)) del(url).catch(() => {}); };
+// Files (PDFs + thumbnails) are stored inside MongoDB (GridFS) - works on Render/any host, no extra service needed.
+// Old records that still hold a http(s) URL keep working (we just redirect to it).
+const isUrl = (u) => /^https?:\/\//i.test(String(u || ''));
+const isId = (u) => /^[a-f\d]{24}$/i.test(String(u || ''));
+const bucket = () => new mongoose.mongo.GridFSBucket(mongoose.connection.db, { bucketName: 'files' });
+const saveFile = (buf, filename, contentType) => new Promise((resolve, reject) => {
+  const s = bucket().openUploadStream(filename, { contentType });
+  s.on('error', reject); s.on('finish', () => resolve(String(s.id))); s.end(buf);
+});
+const rm = (ref) => { if (isId(ref)) bucket().delete(new mongoose.Types.ObjectId(ref)).catch(() => {}); };
+const MAX_MB = Number(process.env.MAX_PDF_MB) || 50;
+const uploader = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_MB * 1024 * 1024, files: 2 } })
+  .fields([{ name: 'file', maxCount: 1 }, { name: 'thumbnail', maxCount: 1 }]);
+const receive = (req, res, next) => uploader(req, res, (e) => {
+  if (!e) return next();
+  res.status(e.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({ message: e.code === 'LIMIT_FILE_SIZE' ? `File too large (max ${MAX_MB} MB)` : e.message });
+});
+// Stream a stored file (supports Range requests so the PDF viewer can load pages quickly)
+async function sendFile(req, res, ref, { download, name } = {}) {
+  if (isUrl(ref)) return res.redirect(302, ref + (download ? (ref.includes('?') ? '&' : '?') + 'download=1' : ''));
+  if (!isId(ref)) return res.status(404).json({ message: 'File not found' });
+  const id = new mongoose.Types.ObjectId(ref);
+  const [f] = await bucket().find({ _id: id }).toArray();
+  if (!f) return res.status(404).json({ message: 'File not found' });
+  let start = 0, end = f.length - 1, status = 200;
+  const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+  if (m && f.length) {
+    if (m[1] !== '') { start = Number(m[1]); if (m[2] !== '') end = Math.min(Number(m[2]), f.length - 1); }
+    else if (m[2] !== '') start = Math.max(0, f.length - Number(m[2]));
+    if (start > end || start >= f.length) { res.set('Content-Range', `bytes */${f.length}`); return res.status(416).end(); }
+    status = 206; res.set('Content-Range', `bytes ${start}-${end}/${f.length}`);
+  }
+  res.status(status).set({
+    'Content-Type': f.contentType || 'application/octet-stream',
+    'Content-Length': f.length ? end - start + 1 : 0,
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'public, max-age=86400',
+  });
+  if (download) res.set('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent((name || 'file').replace(/[\\/:*?"<>|]+/g, '_'))}.pdf`);
+  if (!f.length) return res.end();
+  bucket().openDownloadStream(id, { start, end: end + 1 }).on('error', () => res.destroy()).pipe(res);
+}
 const wrap = (fn) => (req, res) => fn(req, res).catch((e) => { console.error(e); res.status(e.name === 'CastError' ? 404 : 500).json({ message: e.code === 11000 ? 'Already exists' : e.message }); });
 
 
@@ -32,11 +71,15 @@ const wrap2 = (fn) => (req, res, next) => fn(req, res, next).catch((e) => { cons
 const app = express();
 app.disable('x-powered-by');
 app.use((req, res, next) => { res.set('X-Content-Type-Options', 'nosniff'); next(); });
-app.use(cors({ origin: process.env.FRONTEND_ORIGIN || process.env.CLIENT_ORIGIN || true }));
+app.use(cors({ origin: process.env.FRONTEND_ORIGIN || process.env.CLIENT_ORIGIN || true, exposedHeaders: ['Content-Range', 'Accept-Ranges', 'Content-Length', 'Content-Disposition'] }));
 app.use(express.json());
 app.use('/api', wrap2(async (req, res, next) => { await connectDB(); next(); }));
 
-const shape = (p) => { const o = p.toObject(); delete o.file; return o; }; // blob URL of the PDF is only exposed via /file and /download
+const shape = (p) => { // the stored file reference is never exposed; PDF via /file + /download, cover via /thumb
+  const o = p.toObject(); delete o.file;
+  if (o.thumbnail && !isUrl(o.thumbnail)) o.thumbnail = `/api/pdfs/${o._id}/thumb?v=${new Date(o.updatedAt).getTime()}`;
+  return o;
+};
 
 // ---- Auth
 app.post('/api/auth/login', wrap(async (req, res) => {
@@ -63,12 +106,13 @@ app.get('/api/pdfs', wrap(async (req, res) => {
   res.json((await Pdf.find(q).populate('category', 'name').sort('-createdAt')).map(shape));
 }));
 const findVisible = async (id) => { const p = await Pdf.findOne({ _id: id, visible: true }); if (!p) throw Object.assign(new Error('Not found'), { name: 'CastError' }); return p; };
-app.get('/api/pdfs/:id/file', wrap(async (req, res) => { const p = await findVisible(req.params.id); res.redirect(302, p.file); }));
+app.get('/api/pdfs/:id/file', wrap(async (req, res) => { const p = await findVisible(req.params.id); await sendFile(req, res, p.file); }));
+app.get('/api/pdfs/:id/thumb', wrap(async (req, res) => { const p = await findVisible(req.params.id); await sendFile(req, res, p.thumbnail); }));
 app.post('/api/pdfs/:id/view', wrap(async (req, res) => { await findVisible(req.params.id); const p = await Pdf.findByIdAndUpdate(req.params.id, { $inc: { views: 1 } }, { new: true }); res.json({ views: p.views }); }));
 app.get('/api/pdfs/:id/download', wrap(async (req, res) => {
   const p = await findVisible(req.params.id);
   await Pdf.updateOne({ _id: p._id }, { $inc: { downloads: 1 } });
-  res.redirect(302, p.file + (p.file.includes('?') ? '&' : '?') + 'download=1');
+  await sendFile(req, res, p.file, { download: true, name: p.title });
 }));
 
 // ---- Admin
@@ -82,49 +126,32 @@ app.get('/api/admin/stats', protect, wrap(async (req, res) => {
 }));
 app.get('/api/admin/pdfs', protect, wrap(async (req, res) => res.json((await Pdf.find().populate('category', 'name').sort('-createdAt')).map(shape))));
 const fields = (b) => ({ title: b.title, description: b.description, author: b.author, category: b.category || null, visible: b.visible !== 'false' && b.visible !== false });
-// Browser uploads files straight to Vercel Blob (bypasses the 4.5 MB serverless body limit).
-// This route only hands out short-lived upload tokens, and only to a logged-in admin.
-app.post('/api/admin/blob-token', wrap(async (req, res) => {
-  const json = await handleUpload({
-    body: req.body, request: req,
-    onBeforeGenerateToken: async (pathname) => {
-      try { const u = jwt.verify((req.headers.authorization || '').replace('Bearer ', ''), process.env.JWT_SECRET); if (u.role !== 'admin') throw 0; }
-      catch { throw new Error('Unauthorized — please log in'); }
-      const isPdf = pathname.startsWith('pdfs/');
-      return {
-        allowedContentTypes: isPdf ? ['application/pdf'] : ['image/jpeg', 'image/png', 'image/webp', 'image/gif'],
-        maximumSizeInBytes: (isPdf ? 100 : 5) * 1024 * 1024,
-        addRandomSuffix: true,
-      };
-    },
-    onUploadCompleted: async () => {},
-  });
-  res.json(json);
-}));
-const urls = (b) => {
-  if (b.file && !isBlobUrl(b.file)) throw new Error('Invalid file URL');
-  if (b.thumbnail && !isBlobUrl(b.thumbnail)) throw new Error('Invalid thumbnail URL');
-};
-app.post('/api/admin/pdfs', protect, wrap(async (req, res) => {
-  const b = req.body;
-  if (!b.file) return res.status(400).json({ message: 'A PDF file is required' });
+const isPdfBuf = (f) => f && f.buffer.length > 4 && f.buffer.subarray(0, 5).toString() === '%PDF-';
+const okThumb = (f) => !f || /^image\/(jpeg|png|webp|gif)$/.test(f.mimetype);
+app.post('/api/admin/pdfs', protect, receive, wrap(async (req, res) => {
+  const b = req.body, file = req.files?.file?.[0], thumb = req.files?.thumbnail?.[0];
+  if (!file) return res.status(400).json({ message: 'A PDF file is required' });
+  if (!isPdfBuf(file)) return res.status(400).json({ message: 'File is not a valid PDF' });
+  if (!okThumb(thumb)) return res.status(400).json({ message: 'Thumbnail must be an image' });
   if (!b.title?.trim()) return res.status(400).json({ message: 'Title is required' });
-  urls(b);
-  res.status(201).json(shape(await Pdf.create({ ...fields(b), file: b.file, size: Number(b.size) || 0, thumbnail: b.thumbnail || '' })));
+  const fileId = await saveFile(file.buffer, file.originalname, 'application/pdf');
+  const thumbId = thumb ? await saveFile(thumb.buffer, thumb.originalname, thumb.mimetype) : '';
+  res.status(201).json(shape(await Pdf.create({ ...fields(b), file: fileId, size: file.size, thumbnail: thumbId })));
 }));
-app.put('/api/admin/pdfs/:id', protect, wrap(async (req, res) => {
-  const b = req.body;
+app.put('/api/admin/pdfs/:id', protect, receive, wrap(async (req, res) => {
+  const b = req.body, file = req.files?.file?.[0], thumb = req.files?.thumbnail?.[0];
   const p = await Pdf.findById(req.params.id);
   if (!p) return res.status(404).json({ message: 'Not found' });
   if (!b.title?.trim()) return res.status(400).json({ message: 'Title is required' });
-  urls(b);
+  if (file && !isPdfBuf(file)) return res.status(400).json({ message: 'File is not a valid PDF' });
+  if (!okThumb(thumb)) return res.status(400).json({ message: 'Thumbnail must be an image' });
   Object.assign(p, fields(b));
   const oldFile = p.file, oldThumb = p.thumbnail;
-  if (b.file) { p.file = b.file; p.size = Number(b.size) || 0; }
-  if (b.thumbnail) p.thumbnail = b.thumbnail;
+  if (file) { p.file = await saveFile(file.buffer, file.originalname, 'application/pdf'); p.size = file.size; }
+  if (thumb) p.thumbnail = await saveFile(thumb.buffer, thumb.originalname, thumb.mimetype);
   await p.save();
-  if (b.file && oldFile !== b.file) rm(oldFile);
-  if (b.thumbnail && oldThumb !== b.thumbnail) rm(oldThumb);
+  if (file) rm(oldFile);
+  if (thumb) rm(oldThumb);
   res.json(shape(p));
 }));
 app.patch('/api/admin/pdfs/:id/visibility', protect, wrap(async (req, res) => {
