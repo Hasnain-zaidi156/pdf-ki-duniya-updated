@@ -4,36 +4,34 @@ Public library to browse, read (built-in viewer) and download PDFs, plus an admi
 
     pdf-ki-duniya/
     ├── frontend/   React + Vite   (UI)
-    └── backend/    Node + Express (API, MongoDB, uploads)
+    ├── backend/    Node + Express (API, MongoDB)
+    ├── api/        Vercel serverless entry (api/index.js)
+    └── vercel.json Vercel config
 
 ## Run (development)
-Needs Node 18+ and MongoDB (local, or an Atlas URI in `MONGO_URI`).
+Needs Node 22+, a MongoDB (local or Atlas) and a Vercel Blob token (`BLOB_READ_WRITE_TOKEN`) for uploads.
 
-    npm run install:all                 # installs both folders
+    npm run install:all                 # installs root (backend) + frontend
+    cp backend/.env.example backend/.env   # then edit it
 
-**Backend** (API → http://localhost:5000)
+    npm run dev:backend                 # API  -> http://localhost:5000
+    npm run dev:frontend                # site -> http://localhost:5173
 
-    cd backend
-    cp .env.example .env                # then edit it
-    node server.js
+- Admin: http://localhost:5173/#/admin (login from `backend/.env`).
+- Production on one server (non-Vercel): `npm run build && npm start`.
 
-**Frontend** (site → http://localhost:5173)
+## Deploy on Vercel
+1. **MongoDB Atlas**: create a free cluster -> Database Access (user + password) -> Network Access -> allow `0.0.0.0/0` -> copy the connection string (add `/pdf_library` before the `?`).
+2. Push this folder to GitHub (the repo root = the folder containing `vercel.json`).
+3. Vercel -> **Add New Project** -> import the repo. Leave Framework = Other; `vercel.json` already sets the install/build/output. Do not set a Root Directory.
+4. Project -> **Storage -> Create -> Blob** -> connect it to the project (this adds `BLOB_READ_WRITE_TOKEN` automatically). PDFs and thumbnails are stored here.
+5. Project -> **Settings -> Environment Variables**, add:
+   - `MONGO_URI` (Atlas string)
+   - `JWT_SECRET` (long random string, e.g. `openssl rand -hex 32`)
+   - `ADMIN_EMAIL`, `ADMIN_PASSWORD`
+6. **Deploy** (or Redeploy after adding variables). Admin: `https://your-site.vercel.app/#/admin`.
 
-    cd frontend
-    npm run dev
-
-- Public site: http://localhost:5173/
-- Admin: http://localhost:5173/#/admin (login from `backend/.env`, default admin@library.com / Admin@12345)
-- `npm run dev` also exposes the site on your local network (Vite `--host`), so you can test on a phone.
-- Optional auto-restart while editing the backend: `npm run dev` inside `backend/`.
-
-## Run (production, one server)
-    npm run install:all
-    npm run build          # builds frontend/dist
-    npm start              # backend also serves frontend/dist on :5000
-
-In production set a strong `JWT_SECRET` in `backend/.env` and change `ADMIN_PASSWORD`.
-`FRONTEND_ORIGIN` in `backend/.env` is the allowed site origin for CORS.
+Notes: files are uploaded from the browser straight to Blob (no 4.5 MB serverless limit; up to 100 MB per PDF). Login rate-limit is per serverless instance. Change `ADMIN_PASSWORD` after first login (Admin -> password).
 
 ## UI notes
 - Minimal design: white surfaces, hairline borders, one blue accent, one font.
@@ -46,4 +44,4 @@ In production set a strong `JWT_SECRET` in `backend/.env` and change `ADMIN_PASS
 - Download + view counters, hide/show PDFs, categories, dashboard stats
 - Thumbnail optional: auto-generated from page 1
 - Security: bcrypt passwords, JWT (7 days), login rate-limit, PDF content check
-- Files persist in `backend/uploads/` (back this folder up). Database name stays `pdf_library`.
+- Files are stored in Vercel Blob. Database name stays `pdf_library`.

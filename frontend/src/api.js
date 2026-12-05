@@ -1,3 +1,4 @@
+import { upload } from '@vercel/blob/client';
 const tok = () => localStorage.getItem('token');
 async function req(url, { method = 'GET', body, auth } = {}) {
   const h = {};
@@ -11,6 +12,16 @@ async function req(url, { method = 'GET', body, auth } = {}) {
   return d;
 }
 const A = (url, o = {}) => req(url, { ...o, auth: true });
+// Upload straight from the browser to Vercel Blob (the API only issues a token).
+export async function uploadBlob(file, folder) {
+  const safe = (file.name || 'file').replace(/[^\w.\-]+/g, '_');
+  const b = await upload(`${folder}/${safe}`, file, {
+    access: 'public', multipart: file.size > 8e6,
+    handleUploadUrl: '/api/admin/blob-token',
+    headers: { Authorization: 'Bearer ' + tok() },
+  });
+  return b.url;
+}
 export const api = {
   login: (b) => req('/api/auth/login', { method: 'POST', body: b }),
   pdfs: (p) => req('/api/pdfs?' + new URLSearchParams(p)),
@@ -20,7 +31,7 @@ export const api = {
   downloadUrl: (id) => `/api/pdfs/${id}/download`,
   stats: () => A('/api/admin/stats'),
   aPdfs: () => A('/api/admin/pdfs'),
-  savePdf: (fd, id) => A('/api/admin/pdfs' + (id ? '/' + id : ''), { method: id ? 'PUT' : 'POST', body: fd }),
+  savePdf: (body, id) => A('/api/admin/pdfs' + (id ? '/' + id : ''), { method: id ? 'PUT' : 'POST', body }),
   toggle: (id) => A(`/api/admin/pdfs/${id}/visibility`, { method: 'PATCH' }),
   delPdf: (id) => A('/api/admin/pdfs/' + id, { method: 'DELETE' }),
   saveCat: (b, id) => A('/api/admin/categories' + (id ? '/' + id : ''), { method: id ? 'PUT' : 'POST', body: b }),

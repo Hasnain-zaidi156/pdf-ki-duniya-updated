@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useCallback } from 'react';
-import { api, fmtDate, fmtSize } from './api';
+import { api, uploadBlob, fmtDate, fmtSize } from './api';
 import { Btn, Modal, Cover, useToast } from './ui.jsx';
 import { Icon, NAME } from './icons.jsx';
 
@@ -29,17 +29,18 @@ function PdfForm({ pdf, cats, onClose, onSaved }) {
   const submit = async (e) => {
     e.preventDefault();
     if (!pdf && !file) return toast('Please choose a PDF file', 'err');
-    const fd = new FormData();
-    Object.entries(f).forEach(([k, v]) => fd.append(k, v));
-    if (file) fd.append('file', file);
-    if (thumb) fd.append('thumbnail', thumb);
     setBusy(true);
-    // no cover chosen -> build one from page 1 of the PDF (new upload, or replaced PDF that has no cover yet)
-    if (file && !thumb && (!pdf || !pdf.thumbnail)) {
-      try { const { makeThumb } = await import('./thumb.js'); const b = await makeThumb(file); if (b) fd.append('thumbnail', b, 'cover.jpg'); } catch { /* cover is optional */ }
-    }
-    try { await api.savePdf(fd, pdf?._id); toast(pdf ? 'PDF updated' : 'PDF uploaded!'); onSaved(); onClose(); }
-    catch (er) { toast(er.message, 'err'); setBusy(false); }
+    try {
+      const body = { ...f };
+      if (file) { body.file = await uploadBlob(file, 'pdfs'); body.size = file.size; }
+      let cover = thumb;
+      // no cover chosen -> build one from page 1 of the PDF (new upload, or replaced PDF that has no cover yet)
+      if (file && !cover && (!pdf || !pdf.thumbnail)) {
+        try { const { makeThumb } = await import('./thumb.js'); cover = await makeThumb(file); } catch { /* cover is optional */ }
+      }
+      if (cover) body.thumbnail = await uploadBlob(cover instanceof File ? cover : new File([cover], 'cover.jpg', { type: 'image/jpeg' }), 'thumbs');
+      await api.savePdf(body, pdf?._id); toast(pdf ? 'PDF updated' : 'PDF uploaded!'); onSaved(); onClose();
+    } catch (er) { toast(er.message, 'err'); setBusy(false); }
   };
   return (
     <Modal title={pdf ? 'Edit PDF' : 'Upload PDF'} onClose={onClose} wide>
